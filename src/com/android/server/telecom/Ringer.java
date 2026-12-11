@@ -27,6 +27,7 @@ import android.app.NotificationManager;
 import android.app.Person;
 import android.content.Context;
 import android.content.res.Resources;
+import android.database.Cursor;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.media.Ringtone;
@@ -36,6 +37,7 @@ import android.media.VolumeShaper;
 import android.media.audio.Flags;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.UserHandle;
@@ -45,6 +47,7 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 // QTI_BEGIN: 2020-04-08: Telephony: Add vibrating for outgoing call accepted support
 // QTI_END: 2020-04-08: Telephony: Add vibrating for outgoing call accepted support
+import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.telecom.Log;
 import android.telecom.TelecomManager;
@@ -55,12 +58,7 @@ import com.android.internal.annotations.VisibleForTesting;
 import com.android.server.telecom.LogUtils.EventTimer;
 import com.android.server.telecom.flags.FeatureFlags;
 
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.UUID;
+import java.io.File;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -70,6 +68,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
@@ -79,6 +78,13 @@ import java.util.function.Supplier;
 @VisibleForTesting
 public class Ringer {
     private static final String TAG = "TelecomRinger";
+
+    private static final String MEDIA_AUTHORITY = "media";
+
+    // AIDL ringtone effect slots mapped to the stock RTP effects by LiveTapWaveforms.
+    private static final int EFFECT_ONEPLUS_TUNE = 6;
+    private static final int EFFECT_ONEPLUS_TUNE_RHYTHM = 7;
+    private static final int EFFECT_ONEPLUS_NEW_FEELING = 8;
 
     /**
      * Abstraction of vibration.  We used to leverage SystemVibrator which implements the abstract
@@ -605,7 +611,10 @@ public class Ringer {
             // for that thread to run after loading the ringtone. This logic is intended to run even
             // if the loaded ringtone is null. However if a stop event arrives before the ringtone
             // creation finishes, then this consumer can be skipped.
-            final boolean finalUseCustomVibrationEffect = useCustomVibrationEffect;
+            final boolean useSynchronizedVibration = useCustomVibrationEffect
+                    && (!mUseSimplePattern || Settings.System.getInt(
+                            mContext.getContentResolver(), RINGTONE_VIBRATION_PATTERN, 0) == 0);
+            AtomicReference<VibrationEffect> synchronizedVibration = new AtomicReference<>();
             BiConsumer<Pair<Uri, Ringtone>, Boolean> afterRingtoneLogic =
                     (Pair<Uri, Ringtone> ringtoneInfo, Boolean stopped) -> {
                 try {
@@ -624,7 +633,10 @@ public class Ringer {
                         return;
                     }
                     updateVibrationPattern();
-                    final VibrationEffect vibrationEffect = mDefaultVibrationEffect;
+                    VibrationEffect vibrationEffect = synchronizedVibration.get();
+                    if (vibrationEffect == null) {
+                        vibrationEffect = mDefaultVibrationEffect;
+                    }
 
                     boolean isUsingAudioCoupledHaptics =
                             !finalHapticChannelsMuted && ringtone != null
@@ -645,7 +657,15 @@ public class Ringer {
                 }
                 afterRingtoneLogic.accept(/* ringtoneUri, ringtone = */ null, /* stopped= */ false);
             } else if (ringtoneInfoSupplier != null) {
-                mRingtonePlayer.play(ringtoneInfoSupplier, afterRingtoneLogic, isHfpDeviceAttached);
+                final var supplier = ringtoneInfoSupplier;
+                mRingtonePlayer.play(() -> {
+                    var info = supplier.get();
+                    if (useSynchronizedVibration && vibratorReserved
+                            && info != null && info.second != null) {
+                        synchronizedVibration.set(getStockRingtoneVibration(info.first));
+                    }
+                    return info;
+                }, afterRingtoneLogic, isHfpDeviceAttached);
             } else {
                 afterRingtoneLogic.accept(/* ringtoneUri, ringtone = */ null, /* stopped= */ false);
             }
@@ -665,6 +685,58 @@ public class Ringer {
 
     private boolean useCustomVibration(@NonNull Call foregroundCall) {
         return mRingtoneVibrationSupported && hasExplicitVibration(foregroundCall);
+    }
+
+    @Nullable
+    private VibrationEffect getStockRingtoneVibration(@Nullable Uri uri) {
+        if (uri == null) {
+            return null;
+        }
+        File directory = new File(Environment.getProductDirectory(), "media/audio/ringtones");
+        String name;
+        long size;
+        if ("content".equals(uri.getScheme()) && MEDIA_AUTHORITY.equals(uri.getHost())) {
+            // system_server cannot read shared storage audio directly. Query MediaStore instead.
+            String[] columns = {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE};
+            try (Cursor cursor = mContext.getContentResolver().query(uri, columns,
+                    null, null, null)) {
+                if (cursor == null || !cursor.moveToFirst() || cursor.isNull(1)) {
+                    return null;
+                }
+                name = cursor.getString(0);
+                size = cursor.getLong(1);
+            } catch (RuntimeException e) {
+                Log.w(this, "Unable to query ringtone metadata: %s", e.getClass().getSimpleName());
+                return null;
+            }
+        } else if ("file".equals(uri.getScheme()) && uri.getPath() != null) {
+            File file = new File(uri.getPath());
+            if (!directory.equals(file.getParentFile())) {
+                return null;
+            }
+            name = file.getName();
+            size = file.length();
+        } else {
+            return null;
+        }
+        if (name == null || size <= 0) {
+            return null;
+        }
+        int effectId = switch (name) {
+            case "OnePlus_tune.ogg" -> EFFECT_ONEPLUS_TUNE;
+            case "OnePlus_tune_rhythm.ogg" -> EFFECT_ONEPLUS_TUNE_RHYTHM;
+            case "OnePlus_new_feeling.ogg" -> EFFECT_ONEPLUS_NEW_FEELING;
+            default -> -1;
+        };
+        if (effectId < 0 || new File(directory, name).length() != size) {
+            return null;
+        }
+        Vibrator vibrator = mVibrator.getVibrator();
+        if (vibrator == null || vibrator.areAllEffectsSupported(effectId)
+                != Vibrator.VIBRATION_EFFECT_SUPPORT_YES) {
+            return null;
+        }
+        return VibrationEffect.createRepeatingEffect(VibrationEffect.createPredefined(effectId));
     }
 
     private boolean hasExplicitVibration(@NonNull Call foregroundCall) {
